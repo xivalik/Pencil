@@ -1,8 +1,8 @@
+import sqlite3
 import logging
 import asyncio
 import anthropic
 from datetime import datetime, timezone
-from supabase import create_client
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -12,16 +12,12 @@ from telegram.ext import (
     filters,
     ContextTypes,
 )
-from config import TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY, SUPABASE_URL, SUPABASE_KEY
+from config import TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY
 
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("TELEGRAM_BOT_TOKEN environment variable is not set!")
 if not ANTHROPIC_API_KEY:
     raise ValueError("ANTHROPIC_API_KEY environment variable is not set!")
-if not SUPABASE_URL:
-    raise ValueError("SUPABASE_URL environment variable is not set!")
-if not SUPABASE_KEY:
-    raise ValueError("SUPABASE_KEY environment variable is not set!")
 
 anthropic_client = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
 
@@ -33,8 +29,30 @@ logger = logging.getLogger(__name__)
 
 WORD_LIMIT = 100
 
-# ---------------- SUPABASE ----------------
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+# ---------------- DB ----------------
+
+
+def log_message(user_id, username, full_name, text, output):
+    try:
+        with sqlite3.connect("logs.db") as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT, user_id INTEGER, username TEXT,
+                    full_name TEXT, input TEXT, output TEXT)""")
+            conn.execute(
+                "INSERT INTO logs (created_at, user_id, username, full_name, input, output) VALUES (?,?,?,?,?,?)",
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    user_id,
+                    username,
+                    full_name,
+                    text,
+                    output,
+                ),
+            )
+    except Exception as e:
+        logger.error(f"Log error: {e}")
+
 
 # ---------------- MESSAGES ----------------
 
@@ -70,6 +88,7 @@ Use Telegram HTML formatting. EXACTLY this format and nothing else:
 
 # ---------------- CLAUDE API REQUEST ----------------
 
+
 async def run_grammar_correction(text: str) -> str:
     retries = 2
     for attempt in range(retries):
@@ -77,7 +96,6 @@ async def run_grammar_correction(text: str) -> str:
             response = await anthropic_client.messages.create(
                 model="claude-haiku-4-5-20251001",
                 max_tokens=1000,
-                temperature=0.0,
                 system=SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": text}],
             )
@@ -88,39 +106,29 @@ async def run_grammar_correction(text: str) -> str:
                 continue
             raise e
 
-# ---------------- DATABASE LOGGING ----------------
-
-def log_message(tg_id, username, name, message, output):
-    """Insert one row into Supabase. The client is synchronous, so callers
-    run this in a background thread. Never raises — a logging failure must
-    not break the user's reply."""
-    try:
-        supabase.table("Pencil table").insert({
-            "tg_id": tg_id,
-            "username": username,
-            "name": name,
-            "input": message,
-            "output": output,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }).execute()
-    except Exception as e:
-        logger.warning(f"Supabase log failed: {e}")
 
 # ---------------- BLOCK DETECTION ----------------
+
 
 async def handle_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.my_chat_member:
         new_status = update.my_chat_member.new_chat_member.status
         if new_status == "kicked":
             context.user_data.clear()
-            logger.info(f"User {update.effective_user.id} blocked the bot — data cleared")
+            logger.info(
+                f"User {update.effective_user.id} blocked the bot — data cleared"
+            )
+
 
 # ---------------- COMMANDS ----------------
+
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(MSG["start"], parse_mode="HTML")
 
+
 # ---------------- MAIN CHECKER ----------------
+
 
 async def check_grammar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
@@ -128,9 +136,11 @@ async def check_grammar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     def _log(output):
         # Background-log so the reply is never delayed.
-        asyncio.create_task(asyncio.to_thread(
-            log_message, user.id, user.username, user.full_name, text, output
-        ))
+        asyncio.create_task(
+            asyncio.to_thread(
+                log_message, user.id, user.username, user.full_name, text, output
+            )
+        )
 
     word_count = len(text.split())
     if word_count > WORD_LIMIT:
@@ -168,14 +178,18 @@ async def check_grammar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _log(f"ERROR: {e}")
         await msg.edit_text("❌ Error: " + str(e))
 
+
 # ---------------- RUN BOT ----------------
+
 
 def main():
     try:
         app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
         app.add_handler(CommandHandler("start", start_command))
-        app.add_handler(ChatMemberHandler(handle_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
+        app.add_handler(
+            ChatMemberHandler(handle_member_update, ChatMemberHandler.MY_CHAT_MEMBER)
+        )
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, check_grammar))
 
         logger.info("🤖 Bot starting...")
@@ -183,6 +197,7 @@ def main():
     except Exception as e:
         logger.error(f"Failed to start bot: {e}")
         raise
+
 
 if __name__ == "__main__":
     main()

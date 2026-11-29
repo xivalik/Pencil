@@ -3,4 +3,3 @@ python-dotenv
 uvloop
 httpx
 anthropic
-supabase
